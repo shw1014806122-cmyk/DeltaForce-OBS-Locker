@@ -68,6 +68,57 @@ def add_unit(
     )
 
 
+def add_monitoring(
+    db: Database,
+    project_id: str,
+    monitored_at: str = "2026-01-01",
+    location: str = "井场监测点",
+    disturbed_area: float | None = 1,
+    confirmed: int = 1,
+    **overrides: Any,
+) -> str:
+    values = {
+        "project_id": project_id,
+        "monitored_at": monitored_at,
+        "location": location,
+        "personnel": "测试监测人员",
+        "condition_text": "依据测试原始记录录入",
+        "source_note": "测试原始监测记录",
+        "disturbed_area": disturbed_area,
+        "confirmed": confirmed,
+        "created_at": utc_now(),
+        **overrides,
+    }
+    return db.insert("monitoring_records", values)
+
+
+def add_acceptance(
+    db: Database,
+    project_id: str,
+    measure_name: str = "排水沟",
+    category: str = "工程措施",
+    design_quantity: float | None = 100,
+    actual_quantity: float | None = 95,
+    unit: str = "m³",
+    status: str = "已复核",
+    **overrides: Any,
+) -> str:
+    values = {
+        "project_id": project_id,
+        "measure_name": measure_name,
+        "category": category,
+        "design_quantity": design_quantity,
+        "actual_quantity": actual_quantity,
+        "unit": unit,
+        "design_source": "测试设计文件",
+        "actual_source": "测试现场核查记录",
+        "status": status,
+        "created_at": utc_now(),
+        **overrides,
+    }
+    return db.insert("acceptance_records", values)
+
+
 def result_of(record: dict[str, Any]) -> dict[str, Any]:
     return json.loads(record["result_json"])
 
@@ -243,6 +294,9 @@ def test_all_six_indicators(
         ),
         ("seeding", {"area_hm2": 2.5, "rate_kg_hm2": 30}, 75, "kg"),
         ("temporary_cover", {"length": 12.5, "width": 4}, 50, "m²"),
+        ("topsoil_stripping", {"area_hm2": 2, "thickness_m": 0.3}, 6000, "m³"),
+        ("sediment_basin", {"length": 4, "width": 3, "depth": 2}, 24, "m³"),
+        ("slope_protection", {"length": 20, "slope_length": 2.5}, 50, "m²"),
     ],
 )
 def test_measure_formulas(
@@ -259,6 +313,146 @@ def test_measure_formulas(
     assert result["quantity"] == pytest.approx(expected)
     assert result["unit"] == unit
     assert record["status"] == "独立复核通过"
+
+
+def test_monitoring_summary_uses_only_confirmed_traceable_records(
+    db: Database, service: CalculationService, project_id: str
+) -> None:
+    add_monitoring(
+        db, project_id, "2026-01-03", "道路监测点", 1.5,
+        photo_path="", source_note="原始记录B",
+    )
+    add_monitoring(
+        db, project_id, "2026-01-01", "井场监测点", 1.0,
+        photo_path="现场照片A.jpg", longitude=118.5, latitude=37.8,
+        issues_text="测试问题", rectification_text="测试整改记录", source_note="原始记录A",
+    )
+    add_monitoring(
+        db, project_id, "2026-01-02", "未确认点", 99, confirmed=0,
+        source_note="不得纳入汇总",
+    )
+    add_monitoring(
+        db, project_id, "2026-01-04", "管线监测点", None,
+        longitude=118.6, latitude=37.9, source_note="原始记录C",
+    )
+
+    record = service.monitoring_summary(project_id, "监测汇总核查记录")
+    result = result_of(record)
+
+    assert result["record_count"] == 3
+    assert result["excluded_unconfirmed_count"] == 1
+    assert result["monitoring_day_count"] == 3
+    assert result["start_date"] == "2026-01-01"
+    assert result["end_date"] == "2026-01-04"
+    assert result["coverage_days"] == 3
+    assert result["location_count"] == 3
+    assert result["photo_record_count"] == 1
+    assert result["coordinate_record_count"] == 2
+    assert result["issue_record_count"] == 1
+    assert result["rectification_note_count"] == 1
+    assert result["disturbed_observation_count"] == 2
+    assert result["first_disturbed_area"] == 1
+    assert result["latest_disturbed_area"] == 1.5
+    assert result["disturbed_change"] == pytest.approx(0.5)
+    assert result["max_disturbed_area"] == 1.5
+    assert any("未填写扰动面积" in warning for warning in result["warnings"])
+    assert "不推断缺失时段" in result["conclusion_boundary"]
+    saved_inputs = json.loads(record["input_json"])["confirmed_records"]
+    assert [row["location"] for row in saved_inputs] == ["井场监测点", "道路监测点", "管线监测点"]
+    assert all(row["location"] != "未确认点" for row in saved_inputs)
+    sources = json.loads(record["sources_json"])
+    assert "监测汇总核查记录" in sources
+    assert any("原始记录A" in item for item in sources)
+    assert record["status"] == "独立复核通过"
+
+
+def test_monitoring_summary_rejects_missing_confirmation_invalid_date_and_areas(
+    db: Database, service: CalculationService, project_id: str
+) -> None:
+    add_monitoring(db, project_id, confirmed=0)
+    with pytest.raises(CalculationError, match="没有已确认"):
+        service.monitoring_summary(project_id, SOURCE)
+
+    db.execute("DELETE FROM monitoring_records")
+    add_monitoring(db, project_id, monitored_at="2026/01/01")
+    with pytest.raises(CalculationError, match="YYYY-MM-DD"):
+        service.monitoring_summary(project_id, SOURCE)
+
+    db.execute("DELETE FROM monitoring_records")
+    add_monitoring(db, project_id, source_note="")
+    with pytest.raises(CalculationError, match="原始记录来源"):
+        service.monitoring_summary(project_id, SOURCE)
+
+    db.execute("DELETE FROM monitoring_records")
+    add_monitoring(db, project_id, disturbed_area=-1)
+    with pytest.raises(CalculationError, match="非负"):
+        service.monitoring_summary(project_id, SOURCE)
+    assert service.list_records(project_id) == []
+
+
+def test_acceptance_summary_groups_by_unit_and_never_claims_acceptance(
+    db: Database, service: CalculationService, project_id: str
+) -> None:
+    add_acceptance(db, project_id, design_quantity=100, actual_quantity=95)
+    add_acceptance(
+        db, project_id, "种草", "植物措施", 2, 2.5, "hm²",
+        design_source="批复措施表", actual_source="现场测量表",
+    )
+    add_acceptance(
+        db, project_id, "设计变更核查", "设计变更", None, None, "",
+        design_source="", actual_source="",
+    )
+    add_acceptance(
+        db, project_id, "未复核排水沟", actual_quantity=1000, status="待整改",
+    )
+
+    record = service.acceptance_summary(project_id, "验收数量复核记录")
+    result = result_of(record)
+    groups = {group["category"]: group for group in result["groups"]}
+
+    assert result["verified_record_count"] == 3
+    assert result["excluded_unreviewed_count"] == 1
+    assert result["quantified_record_count"] == 2
+    assert result["unquantified_record_count"] == 1
+    assert groups["工程措施"]["design_total"] == 100
+    assert groups["工程措施"]["actual_total"] == 95
+    assert groups["工程措施"]["completion_rate"] == 95
+    assert groups["植物措施"]["completion_rate"] == 125
+    assert "overall_completion_rate" not in result
+    assert "不自动生成验收通过结论" in result["conclusion_boundary"]
+    assert any("超过设计量" in warning for warning in result["warnings"])
+    assert any("待核查或待整改" in warning for warning in result["warnings"])
+    sources = json.loads(record["sources_json"])
+    assert any("批复措施表" in item and "现场测量表" in item for item in sources)
+    assert record["status"] == "独立复核通过"
+
+
+def test_acceptance_summary_zero_design_and_invalid_records(
+    db: Database, service: CalculationService, project_id: str
+) -> None:
+    with pytest.raises(CalculationError, match="没有已复核"):
+        service.acceptance_summary(project_id, SOURCE)
+
+    add_acceptance(db, project_id, design_quantity=0, actual_quantity=2)
+    record = service.acceptance_summary(project_id, SOURCE)
+    group = result_of(record)["groups"][0]
+    assert group["design_total"] == 0
+    assert group["actual_total"] == 2
+    assert group["completion_rate"] is None
+    assert any("设计量合计为0" in item for item in result_of(record)["warnings"])
+
+    add_acceptance(db, project_id, "缺少单位", unit="")
+    with pytest.raises(CalculationError, match="计量单位"):
+        service.acceptance_summary(project_id, SOURCE)
+    db.execute("DELETE FROM acceptance_records WHERE measure_name = '缺少单位'")
+    add_acceptance(db, project_id, "负数实际量", actual_quantity=-1)
+    with pytest.raises(CalculationError, match="非负"):
+        service.acceptance_summary(project_id, SOURCE)
+    db.execute("DELETE FROM acceptance_records WHERE measure_name = '负数实际量'")
+    add_acceptance(db, project_id, "缺少设计来源", design_source="")
+    with pytest.raises(CalculationError, match="设计来源"):
+        service.acceptance_summary(project_id, SOURCE)
+    assert len(service.list_records(project_id)) == 1
 
 
 def test_hydraulic_formulas_and_zero_slope_boundary(
@@ -283,6 +477,39 @@ def test_hydraulic_formulas_and_zero_slope_boundary(
         project_id, {**manning_values, "slope": 0}, SOURCE
     ))
     assert zero["flow_m3_s"] == 0
+
+
+def test_hydraulic_trapezoid_geometry_flow_and_boundaries(
+    service: CalculationService, project_id: str
+) -> None:
+    values = {
+        "bottom": 2,
+        "side_slope": 1.5,
+        "water_depth": 1,
+        "roughness": 0.03,
+        "slope": 0.01,
+    }
+    record = service.hydraulic_trapezoid(project_id, values, SOURCE)
+    result = result_of(record)
+    area = 3.5
+    perimeter = 2 + 2 * math.sqrt(1 + 1.5**2)
+    radius = area / perimeter
+    assert result["area_m2"] == pytest.approx(area)
+    assert result["wetted_perimeter_m"] == pytest.approx(perimeter)
+    assert result["hydraulic_radius_m"] == pytest.approx(radius)
+    assert result["flow_m3_s"] == pytest.approx(
+        area * radius ** (2 / 3) * math.sqrt(0.01) / 0.03
+    )
+    assert "不替代设计洪水" in record["formula"]
+    assert record["status"] == "独立复核通过"
+
+    zero = result_of(service.hydraulic_trapezoid(project_id, {**values, "slope": 0}, SOURCE))
+    assert zero["flow_m3_s"] == 0
+    for key in ("bottom", "water_depth", "roughness"):
+        with pytest.raises(CalculationError, match=key):
+            service.hydraulic_trapezoid(project_id, {**values, key: 0}, SOURCE)
+    with pytest.raises(CalculationError, match="非负"):
+        service.hydraulic_trapezoid(project_id, {**values, "side_slope": -1}, SOURCE)
 
 
 def test_investment_breakdown_contingency_and_unicode_persistence(
@@ -324,6 +551,9 @@ def test_empty_source_rejected_by_every_calculation_method(
         lambda source: service.measure(project_id, "land_treatment", {}, source),
         lambda source: service.hydraulic_rational(project_id, {}, source),
         lambda source: service.hydraulic_manning(project_id, {}, source),
+        lambda source: service.hydraulic_trapezoid(project_id, {}, source),
+        lambda source: service.monitoring_summary(project_id, source),
+        lambda source: service.acceptance_summary(project_id, source),
         lambda source: service.investment(project_id, {}, source),
     ]
     for call in calls:
@@ -363,6 +593,20 @@ def test_missing_negative_and_zero_denominator_parameters_do_not_save(
         ),
         lambda: service.hydraulic_manning(
             project_id, {"roughness": 0, "area": 2, "hydraulic_radius": 1, "slope": 0.1}, SOURCE
+        ),
+        lambda: service.hydraulic_rational(
+            project_id,
+            {"runoff_coefficient": 1.1, "rainfall_mm_h": 20, "area_km2": 2},
+            SOURCE,
+        ),
+        lambda: service.measure(
+            project_id, "topsoil_stripping", {"area_hm2": 1, "thickness_m": 0}, SOURCE
+        ),
+        lambda: service.measure(
+            project_id, "sediment_basin", {"length": 1, "width": 0, "depth": 1}, SOURCE
+        ),
+        lambda: service.measure(
+            project_id, "slope_protection", {"length": 1, "slope_length": 0}, SOURCE
         ),
         lambda: service.investment(
             project_id,

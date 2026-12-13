@@ -29,6 +29,14 @@ class ArchiveService:
             "engineering_units": self.db.all("SELECT * FROM engineering_units WHERE project_id = ?", (project_id,)),
             "calculations": self.db.all("SELECT * FROM calculation_records WHERE project_id = ?", (project_id,)),
             "review_findings": self.db.all("SELECT * FROM review_findings WHERE project_id = ?", (project_id,)),
+            "ai_review_runs": self.db.all("SELECT * FROM ai_review_runs WHERE project_id = ?", (project_id,)),
+            "ai_review_opinions": self.db.all("SELECT * FROM ai_review_opinions WHERE project_id = ?", (project_id,)),
+            "ai_review_dispositions": self.db.all(
+                "SELECT d.* FROM ai_review_dispositions d JOIN ai_review_opinions o ON o.id = d.opinion_id "
+                "WHERE o.project_id = ? ORDER BY d.created_at", (project_id,),
+            ),
+            "external_reviews": self.db.all("SELECT * FROM external_reviews WHERE project_id = ?", (project_id,)),
+            "quality_gates": self.db.all("SELECT * FROM quality_gates WHERE project_id = ?", (project_id,)),
             "document_manifest": [
                 {key: value for key, value in row.items() if key not in {"recognition_text", "original_path", "stored_path"}}
                 for row in documents

@@ -7,10 +7,12 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
   exit 1
 fi
 PYTHON="${PYTHON:-python3}"
+"$PYTHON" -c 'import sys; assert sys.version_info >= (3, 10), "需要 Python 3.10 或更高版本"'
 if [[ ! -d .venv_mac ]]; then
   "$PYTHON" -m venv .venv_mac
 fi
-./.venv_mac/bin/python -m pip install -r requirements.txt pyinstaller
+./.venv_mac/bin/python -m pip install --disable-pip-version-check -r requirements.txt pyinstaller
+QT_QPA_PLATFORM=offscreen ./.venv_mac/bin/python -m pytest -q
 mkdir -p resources
 if [[ ! -f resources/app.icns ]]; then
   if [[ ! -f resources/app.png ]]; then
@@ -28,6 +30,7 @@ if [[ ! -f resources/app.icns ]]; then
 fi
 ./.venv_mac/bin/pyinstaller \
   --noconfirm --clean --windowed --noconsole \
+  --osx-bundle-identifier "com.dongying.watersoil" \
   --name "东营油田水保平台" \
   --icon resources/app.icns \
   --add-data "resources:resources" \

@@ -8,9 +8,11 @@ from app.seed import seed_public_data
 from app.services.archive import ArchiveService
 from app.services.backup import BackupService
 from app.services.calculations import CalculationService
+from app.services.cad import CADService
 from app.services.diagnostics import DiagnosisService
 from app.services.documents import DocumentService
 from app.services.gis import GISService
+from app.services.knowledge import KnowledgeService
 from app.services.models import ModelService
 from app.services.projects import ProjectService
 from app.services.reports import ReportService
@@ -33,9 +35,11 @@ class AppContext(QObject):
         self.reports = ReportService(self.db)
         self.review = ReviewService(self.db)
         self.models = ModelService(self.db)
+        self.knowledge = KnowledgeService(self.db)
         self.backups = BackupService(self.db)
         self.archive = ArchiveService(self.db)
         self.gis = GISService()
+        self.cad = CADService()
         self.current_project_id = ""
         saved = self.db.setting("current_project_id")
         projects = self.projects.list()

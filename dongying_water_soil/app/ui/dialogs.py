@@ -10,7 +10,9 @@ from PySide6.QtWidgets import (
     QSpinBox, QTabWidget, QTextEdit, QVBoxLayout, QWidget,
 )
 
-from app.constants import DOCUMENT_CATEGORIES, PROJECT_STATUSES, PROJECT_TYPES
+from app.constants import (
+    DOCUMENT_CATEGORIES, EXPERTS, EXTERNAL_REVIEW_STATEMENT, PROJECT_STATUSES, PROJECT_TYPES,
+)
 from app.ui.widgets import button, fill_form, label
 
 
@@ -369,4 +371,73 @@ class AcceptanceDialog(FormDialog):
             "unit": self.unit.text().strip(), "design_source": self.design_source.text().strip(),
             "actual_source": self.actual_source.text().strip(), "status": self.status.currentText(),
             "issue": self.issue.toPlainText().strip(), "rectification": self.rectification.toPlainText().strip(),
+        }
+
+
+class ExternalReviewDialog(FormDialog):
+    def __init__(self, deliverable_title: str, parent=None):
+        super().__init__("登记外部专业审核", parent, 780)
+        self.layout.addWidget(label(f"审核对象：{deliverable_title}", "SectionTitle"))
+        self.layout.addWidget(label(
+            "仅登记真实发生的外部专业审核。软件不能验证签章法律效力，也不会把AI意见转换成人工专家意见。",
+            "Muted",
+        ))
+        grid = QGridLayout()
+        self.layout.addLayout(grid)
+        self.reviewer_name = QLineEdit()
+        self.organization = QLineEdit()
+        self.professional_title = QLineEdit()
+        self.expertise = QComboBox()
+        self.expertise.addItems(EXPERTS)
+        self.reviewed_at = QLineEdit()
+        self.reviewed_at.setPlaceholderText("YYYY-MM-DD")
+        self.conclusion = QComboBox()
+        self.conclusion.addItems(["通过", "整改后复审", "不通过"])
+        fill_form(grid, [
+            ("审核人员 *", self.reviewer_name), ("所在单位 *", self.organization),
+            ("职称或专业身份 *", self.professional_title), ("审核专业", self.expertise),
+            ("审核日期 *", self.reviewed_at), ("审核结论", self.conclusion),
+        ])
+        self.review_scope = QTextEdit("成果全文、计算记录及已归档原始依据")
+        self.opinion = QTextEdit()
+        self.opinion.setPlaceholderText("如实填写主要审核意见、保留事项及适用范围")
+        for title, widget in (("审核范围 *", self.review_scope), ("审核意见 *", self.opinion)):
+            widget.setMaximumHeight(80)
+            self.layout.addWidget(label(title, "Muted"))
+            self.layout.addWidget(widget)
+        self.signed_file = QLineEdit()
+        self.signed_file.setReadOnly(True)
+        self.signed_file.setPlaceholderText("选择包含真实签署意见的文件；归档后计算SHA-256")
+        choose = QPushButton("选择签署审核文件")
+        choose.clicked.connect(self._choose_file)
+        file_row = QHBoxLayout()
+        file_row.addWidget(self.signed_file, 1)
+        file_row.addWidget(choose)
+        self.layout.addWidget(label("签署审核文件 *", "Muted"))
+        self.layout.addLayout(file_row)
+        self.responsibility = QCheckBox(EXTERNAL_REVIEW_STATEMENT)
+        self.layout.addWidget(self.responsibility)
+        self.layout.addWidget(self.buttons)
+
+    def _choose_file(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "选择外部审核签署文件", "", "文档或图片 (*.pdf *.docx *.jpg *.jpeg *.png);;所有文件 (*)"
+        )
+        if path:
+            self.signed_file.setText(path)
+
+    def values(self) -> dict[str, Any]:
+        return {
+            "reviewer_name": self.reviewer_name.text().strip(),
+            "organization": self.organization.text().strip(),
+            "professional_title": self.professional_title.text().strip(),
+            "expertise": self.expertise.currentText(),
+            "reviewed_at": self.reviewed_at.text().strip(),
+            "review_scope": self.review_scope.toPlainText().strip(),
+            "conclusion": self.conclusion.currentText(),
+            "opinion": self.opinion.toPlainText().strip(),
+            "signed_file_path": self.signed_file.text().strip(),
+            "responsibility_statement": (
+                EXTERNAL_REVIEW_STATEMENT if self.responsibility.isChecked() else ""
+            ),
         }

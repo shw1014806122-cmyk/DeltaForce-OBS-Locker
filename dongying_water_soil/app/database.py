@@ -202,6 +202,37 @@ CREATE TABLE IF NOT EXISTS deliverables (
     created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS external_reviews (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    deliverable_id TEXT NOT NULL REFERENCES deliverables(id) ON DELETE CASCADE,
+    document_id TEXT NOT NULL REFERENCES documents(id),
+    reviewer_name TEXT NOT NULL,
+    organization TEXT NOT NULL,
+    professional_title TEXT NOT NULL,
+    expertise TEXT NOT NULL,
+    reviewed_at TEXT NOT NULL,
+    review_scope TEXT NOT NULL,
+    conclusion TEXT NOT NULL,
+    opinion TEXT NOT NULL,
+    responsibility_statement TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS quality_gates (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    deliverable_id TEXT NOT NULL REFERENCES deliverables(id) ON DELETE CASCADE,
+    external_review_id TEXT REFERENCES external_reviews(id),
+    status TEXT NOT NULL,
+    checks_json TEXT NOT NULL,
+    deliverable_sha256 TEXT NOT NULL DEFAULT '',
+    source_fingerprint TEXT NOT NULL,
+    project_version INTEGER NOT NULL,
+    confirmed_by TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS versions (
     id TEXT PRIMARY KEY,
     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -237,6 +268,51 @@ CREATE TABLE IF NOT EXISTS model_configs (
     created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS ai_review_runs (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    deliverable_type TEXT NOT NULL,
+    requested_by TEXT NOT NULL,
+    input_json TEXT NOT NULL,
+    input_sha256 TEXT NOT NULL,
+    assignments_json TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    completed_at TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS ai_review_opinions (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES ai_review_runs ON DELETE CASCADE,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    expert TEXT NOT NULL,
+    task TEXT NOT NULL,
+    config_id TEXT NOT NULL REFERENCES model_configs(id),
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    status TEXT NOT NULL,
+    raw_opinion TEXT NOT NULL DEFAULT '',
+    error TEXT NOT NULL DEFAULT '',
+    disposition TEXT NOT NULL DEFAULT '待人工甄别',
+    disposition_note TEXT NOT NULL DEFAULT '',
+    disposition_by TEXT NOT NULL DEFAULT '',
+    disposition_at TEXT NOT NULL DEFAULT '',
+    finding_id TEXT REFERENCES review_findings(id),
+    created_at TEXT NOT NULL,
+    completed_at TEXT NOT NULL DEFAULT '',
+    UNIQUE(run_id, expert)
+);
+
+CREATE TABLE IF NOT EXISTS ai_review_dispositions (
+    id TEXT PRIMARY KEY,
+    opinion_id TEXT NOT NULL REFERENCES ai_review_opinions(id) ON DELETE CASCADE,
+    decision TEXT NOT NULL,
+    note TEXT NOT NULL,
+    operator TEXT NOT NULL,
+    finding_id TEXT REFERENCES review_findings(id),
+    created_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS activity_logs (
     id TEXT PRIMARY KEY,
     project_id TEXT,
@@ -249,6 +325,12 @@ CREATE INDEX IF NOT EXISTS idx_documents_project ON documents(project_id);
 CREATE INDEX IF NOT EXISTS idx_units_project ON engineering_units(project_id);
 CREATE INDEX IF NOT EXISTS idx_calculations_project ON calculation_records(project_id);
 CREATE INDEX IF NOT EXISTS idx_findings_project ON review_findings(project_id);
+CREATE INDEX IF NOT EXISTS idx_external_reviews_project ON external_reviews(project_id);
+CREATE INDEX IF NOT EXISTS idx_external_reviews_deliverable ON external_reviews(deliverable_id);
+CREATE INDEX IF NOT EXISTS idx_quality_gates_deliverable ON quality_gates(deliverable_id);
+CREATE INDEX IF NOT EXISTS idx_ai_review_runs_project ON ai_review_runs(project_id);
+CREATE INDEX IF NOT EXISTS idx_ai_review_opinions_project ON ai_review_opinions(project_id);
+CREATE INDEX IF NOT EXISTS idx_ai_review_opinions_run ON ai_review_opinions(run_id);
 """
 
 

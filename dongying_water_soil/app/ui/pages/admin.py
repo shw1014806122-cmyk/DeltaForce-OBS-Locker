@@ -12,7 +12,6 @@ from PySide6.QtWidgets import (
 )
 
 from app import APP_NAME
-from app.database import utc_now
 from app.services.models import PROVIDERS
 from app.ui.dialogs import FormDialog
 from app.ui.widgets import (
@@ -59,7 +58,7 @@ class KnowledgeDialog(FormDialog):
 
 class KnowledgePage(Page):
     def __init__(self, context):
-        super().__init__(context, "法规与区域知识库", "检索法规、技术标准与东营区域资料；摘要只用于辅助核查，适用性仍须依据正式原文人工确认。")
+        super().__init__(context, "法规与区域知识库", "支持空格分隔多关键词及类别、效力状态、适用区域组合检索；摘要只用于辅助核查，适用性仍须依据正式原文人工确认。")
         toolbar = QHBoxLayout()
         self.keyword = QLineEdit()
         self.keyword.setPlaceholderText("搜索标题、内容、文号、发布机构或区域")
@@ -68,6 +67,12 @@ class KnowledgePage(Page):
         self.category_filter = QComboBox()
         self.category_filter.currentTextChanged.connect(self.refresh)
         toolbar.addWidget(self.category_filter)
+        self.status_filter = QComboBox()
+        self.status_filter.currentTextChanged.connect(self.refresh)
+        toolbar.addWidget(self.status_filter)
+        self.region_filter = QComboBox()
+        self.region_filter.currentTextChanged.connect(self.refresh)
+        toolbar.addWidget(self.region_filter)
         add = button("新增知识条目", primary=True)
         add.clicked.connect(self.add_entry)
         toolbar.addWidget(add)
@@ -95,29 +100,28 @@ class KnowledgePage(Page):
         self._entries: dict[str, dict[str, Any]] = {}
 
     def refresh(self) -> None:
-        previous_category = self.category_filter.currentText()
-        entries = self.context.db.all("SELECT * FROM knowledge_entries ORDER BY category, title")
-        categories = sorted({str(row.get("category") or "") for row in entries if row.get("category")})
-        self.category_filter.blockSignals(True)
-        self.category_filter.clear()
-        self.category_filter.addItem("全部类别")
-        self.category_filter.addItems(categories)
-        category = previous_category if previous_category in categories else "全部类别"
-        self.category_filter.setCurrentText(category)
-        self.category_filter.blockSignals(False)
+        entries = self.context.knowledge.list()
+        filter_definitions = (
+            (self.category_filter, "全部类别", "category"),
+            (self.status_filter, "全部效力状态", "status"),
+            (self.region_filter, "全部适用区域", "region"),
+        )
+        selected: dict[str, str] = {}
+        for combo, all_label, key in filter_definitions:
+            previous = combo.currentText()
+            values = sorted({str(row.get(key) or "") for row in entries if row.get(key)})
+            combo.blockSignals(True)
+            combo.clear()
+            combo.addItem(all_label)
+            combo.addItems(values)
+            combo.setCurrentText(previous if previous in values else all_label)
+            combo.blockSignals(False)
+            selected[key] = "" if combo.currentText() == all_label else combo.currentText()
 
-        keyword = self.keyword.text().strip().casefold()
-        selected_category = "" if category == "全部类别" else category
-        filtered = []
-        for entry in entries:
-            if selected_category and entry.get("category") != selected_category:
-                continue
-            searchable = " ".join(str(entry.get(key) or "") for key in (
-                "category", "title", "content", "number", "issuer", "region", "source_url",
-            )).casefold()
-            if keyword and keyword not in searchable:
-                continue
-            filtered.append(entry)
+        filtered = self.context.knowledge.search(
+            keyword=self.keyword.text(), category=selected["category"],
+            status=selected["status"], region=selected["region"],
+        )
         self._entries = {row["id"]: row for row in filtered}
         self.table.set_rows(
             [[row["category"], row["title"], row["number"], row["status"], row["region"]] for row in filtered],
@@ -173,7 +177,7 @@ class KnowledgePage(Page):
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
         try:
-            self.context.db.insert("knowledge_entries", {**dialog._values, "verified_at": utc_now()})
+            self.context.knowledge.add(dialog._values)
             self.context.touch()
             self.refresh()
             self.info("知识条目已保存。后续引用时仍须核对正式原文及适用条件。")
@@ -184,7 +188,7 @@ class KnowledgePage(Page):
 class ModelDialog(FormDialog):
     def __init__(self, config: dict[str, Any] | None = None, parent=None):
         super().__init__("编辑模型配置" if config else "新增模型配置", parent, 680)
-        self.layout.addWidget(label("仅配置兼容接口。API 密钥加密保存在本机，保存后不会回显；在线发送项目资料必须另行人工确认。", "Muted"))
+        self.layout.addWidget(label("仅配置兼容接口。远程接口必须使用HTTPS，HTTP仅限本机回环地址；API密钥加密保存在本机且不会回显，在线发送项目资料必须另行人工确认。", "Muted"))
         form = QFormLayout()
         self.name = QLineEdit()
         self.provider = QComboBox()
@@ -591,7 +595,7 @@ class SettingsPage(Page):
         backup_row.addWidget(restore)
         backup_row.addStretch()
         backup_card.layout.addLayout(backup_row)
-        backup_card.layout.addWidget(label("备份包含数据库、项目档案和导出成果。恢复会替换当前数据库与档案；系统会先自动生成恢复前备份，完成后必须重新启动应用。", "Muted"))
+        backup_card.layout.addWidget(label("备份包含数据库、项目档案和导出成果，并逐项记录SHA-256与大小；API密钥及本机密钥文件不纳入备份，换机恢复后须重新录入。恢复会替换当前数据库与档案；系统会先自动生成恢复前备份，完成后必须重新启动应用。", "Muted"))
         self.layout.addWidget(backup_card)
         self.layout.addStretch()
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import Mapping
+from datetime import date
 from decimal import Decimal, InvalidOperation, ROUND_CEILING
 from fractions import Fraction
 from typing import Any
@@ -46,6 +47,228 @@ class CalculationService:
             raise CalculationError("只有独立复核通过的计算记录才能人工确认")
         self.db.update("calculation_records", record_id, {"review_status": "人工已确认"})
         return self._saved_record(record_id)
+
+    def monitoring_summary(self, project_id: str, source: str) -> dict[str, Any]:
+        source = self._prepare(project_id, source)
+        rows = self.db.all(
+            "SELECT * FROM monitoring_records WHERE project_id = ? "
+            "ORDER BY monitored_at, created_at, id",
+            (project_id,),
+        )
+        confirmed = [row for row in rows if row["confirmed"]]
+        if not confirmed:
+            raise CalculationError("没有已确认的监测记录，不能汇总监测数据")
+
+        dated_entries: list[tuple[date, dict[str, Any]]] = []
+        for row in confirmed:
+            context = f"监测记录 {row['id']}"
+            monitored_at = self._text(row["monitored_at"], f"{context}日期")
+            try:
+                monitored_on = date.fromisoformat(monitored_at)
+            except ValueError:
+                raise CalculationError(f"{context}日期必须为 YYYY-MM-DD") from None
+            if not str(row["source_note"] or "").strip():
+                raise CalculationError(f"{context}缺少原始记录来源")
+            entry = dict(row)
+            if row["disturbed_area"] is not None:
+                entry["disturbed_area"] = self._number(row, "disturbed_area", context=context)
+            dated_entries.append((monitored_on, entry))
+
+        dated_entries.sort(key=lambda item: (item[0], item[1]["created_at"], item[1]["id"]))
+        entries = [entry for _, entry in dated_entries]
+        area_entries = [entry for entry in entries if entry["disturbed_area"] is not None]
+        areas = [entry["disturbed_area"] for entry in area_entries]
+        first_area = areas[0] if areas else None
+        latest_area = areas[-1] if areas else None
+        coverage_days = (dated_entries[-1][0] - dated_entries[0][0]).days
+        excluded_count = len(rows) - len(entries)
+        missing_area_count = len(entries) - len(area_entries)
+        photo_count = sum(bool(str(row["photo_path"] or "").strip()) for row in entries)
+        coordinate_count = sum(
+            row["longitude"] is not None and row["latitude"] is not None for row in entries
+        )
+        issue_count = sum(bool(str(row["issues_text"] or "").strip()) for row in entries)
+        rectification_note_count = sum(
+            bool(str(row["rectification_text"] or "").strip()) for row in entries
+        )
+        warnings = []
+        if excluded_count:
+            warnings.append(f"已排除{excluded_count}条未经人工确认的监测记录。")
+        if missing_area_count:
+            warnings.append(f"{missing_area_count}条已确认记录未填写扰动面积，未纳入面积变化计算。")
+        if photo_count < len(entries):
+            warnings.append(f"{len(entries) - photo_count}条已确认记录未关联现场照片。")
+        if coordinate_count < len(entries):
+            warnings.append(f"{len(entries) - coordinate_count}条已确认记录缺少完整坐标。")
+
+        result = {
+            "record_count": len(entries),
+            "excluded_unconfirmed_count": excluded_count,
+            "monitoring_day_count": len({item[0] for item in dated_entries}),
+            "start_date": entries[0]["monitored_at"],
+            "end_date": entries[-1]["monitored_at"],
+            "coverage_days": coverage_days,
+            "location_count": len({row["location"] for row in entries}),
+            "photo_record_count": photo_count,
+            "coordinate_record_count": coordinate_count,
+            "issue_record_count": issue_count,
+            "rectification_note_count": rectification_note_count,
+            "disturbed_observation_count": len(areas),
+            "first_disturbed_area": first_area,
+            "latest_disturbed_area": latest_area,
+            "disturbed_change": latest_area - first_area if areas else None,
+            "max_disturbed_area": max(areas) if areas else None,
+            "warnings": warnings,
+            "conclusion_boundary": "仅汇总已确认记录，不推断缺失时段，不据此判定防治效果或监测任务完成。",
+        }
+        independent = {
+            "record_count": len(entries),
+            "excluded_unconfirmed_count": len(rows) - len(confirmed),
+            "monitoring_day_count": len({row["monitored_at"] for row in entries}),
+            "coverage_days": (
+                date.fromisoformat(max(row["monitored_at"] for row in entries))
+                - date.fromisoformat(min(row["monitored_at"] for row in entries))
+            ).days,
+            "location_count": len({row["location"] for row in reversed(entries)}),
+            "photo_record_count": sum(bool(row["photo_path"]) for row in entries),
+            "coordinate_record_count": sum(
+                None not in (row["longitude"], row["latitude"]) for row in entries
+            ),
+            "issue_record_count": sum(bool(row["issues_text"]) for row in entries),
+            "rectification_note_count": sum(bool(row["rectification_text"]) for row in entries),
+            "disturbed_observation_count": len(areas),
+            "first_disturbed_area": float(first_area) if first_area is not None else None,
+            "latest_disturbed_area": float(latest_area) if latest_area is not None else None,
+            "disturbed_change": (
+                math.fsum([float(latest_area), -float(first_area)]) if areas else None
+            ),
+            "max_disturbed_area": max(float(value) for value in areas) if areas else None,
+        }
+        sources = list(dict.fromkeys([
+            source,
+            *[
+                f"{row['monitored_at']} {row['location']}：{str(row['source_note']).strip()}"
+                for row in entries
+            ],
+        ]))
+        return self._record(
+            project_id, "monitoring_summary",
+            {"confirmed_records": entries, "excluded_unconfirmed_count": excluded_count},
+            result, sources,
+            "仅纳入 confirmed=1 且来源完整的监测记录；扰动面积变化=按日期排列的最新有效观测值-"
+            "最早有效观测值，max_disturbed_area 为已录入有效观测中的最大值；coverage_days="
+            "末日日期-首日日期。缺失面积不参与面积统计，所有数量仅覆盖本次已确认记录。",
+            independent,
+        )
+
+    def acceptance_summary(self, project_id: str, source: str) -> dict[str, Any]:
+        source = self._prepare(project_id, source)
+        rows = self.db.all(
+            "SELECT * FROM acceptance_records WHERE project_id = ? ORDER BY created_at, id",
+            (project_id,),
+        )
+        verified = [row for row in rows if row["status"] == "已复核"]
+        if not verified:
+            raise CalculationError("没有已复核的验收核查记录，不能汇总结算数量")
+
+        entries: list[dict[str, Any]] = []
+        grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        warnings = []
+        unquantified_count = 0
+        for row in verified:
+            context = f"验收核查记录 {row['measure_name']}"
+            entry = dict(row)
+            design = (
+                None if row["design_quantity"] is None
+                else self._number(row, "design_quantity", context=context)
+            )
+            actual = (
+                None if row["actual_quantity"] is None
+                else self._number(row, "actual_quantity", context=context)
+            )
+            if design is not None and not str(row["design_source"] or "").strip():
+                raise CalculationError(f"{context}填写了设计量但缺少设计来源")
+            if actual is not None and not str(row["actual_source"] or "").strip():
+                raise CalculationError(f"{context}填写了实际量但缺少实际来源")
+            entry["design_quantity"] = design
+            entry["actual_quantity"] = actual
+            entries.append(entry)
+            if design is None or actual is None:
+                unquantified_count += 1
+                continue
+            category = self._text(row["category"], f"{context}类别")
+            unit = self._text(row["unit"], f"{context}计量单位")
+            grouped.setdefault((category, unit), []).append(entry)
+
+        excluded_count = len(rows) - len(verified)
+        if excluded_count:
+            warnings.append(f"已排除{excluded_count}条待核查或待整改记录。")
+        if unquantified_count:
+            warnings.append(f"{unquantified_count}条已复核记录缺少设计量或实际量，未纳入数量合计。")
+
+        groups = []
+        independent_groups = []
+        for (category, unit), items in sorted(grouped.items()):
+            design_total = sum((item["design_quantity"] for item in items), Decimal(0))
+            actual_total = sum((item["actual_quantity"] for item in items), Decimal(0))
+            completion_rate = (
+                actual_total / design_total * Decimal(100) if design_total > 0 else None
+            )
+            if completion_rate is None:
+                warnings.append(f"{category}（{unit}）设计量合计为0，完成率不计算。")
+            elif actual_total > design_total:
+                warnings.append(f"{category}（{unit}）实际量超过设计量，须核查设计变更和计量口径。")
+            groups.append({
+                "category": category,
+                "unit": unit,
+                "record_count": len(items),
+                "design_total": design_total,
+                "actual_total": actual_total,
+                "completion_rate": completion_rate,
+            })
+            design_check = math.fsum(float(item["design_quantity"]) for item in reversed(items))
+            actual_check = math.fsum(float(item["actual_quantity"]) for item in reversed(items))
+            independent_groups.append({
+                "category": category,
+                "unit": unit,
+                "record_count": len(items),
+                "design_total": design_check,
+                "actual_total": actual_check,
+                "completion_rate": actual_check / design_check * 100.0 if design_check else None,
+            })
+
+        result = {
+            "verified_record_count": len(verified),
+            "excluded_unreviewed_count": excluded_count,
+            "quantified_record_count": len(verified) - unquantified_count,
+            "unquantified_record_count": unquantified_count,
+            "groups": groups,
+            "warnings": warnings,
+            "conclusion_boundary": "按类别和单位汇总已复核记录，不跨单位合计，不自动生成验收通过结论。",
+        }
+        sources = list(dict.fromkeys([
+            source,
+            *[
+                f"{row['measure_name']}设计来源：{row['design_source'] or '未提供'}；"
+                f"实际来源：{row['actual_source'] or '未提供'}"
+                for row in entries
+            ],
+        ]))
+        return self._record(
+            project_id, "acceptance_summary",
+            {"verified_records": entries, "excluded_unreviewed_count": excluded_count},
+            result, sources,
+            "仅纳入 status=已复核 的记录；设计量和实际量均存在的记录按 category+unit 分组，"
+            "design_total/actual_total 为组内合计，completion_rate=actual_total/design_total×100%；"
+            "设计量合计为0时完成率为空。缺少任一数量的记录不纳入合计，不进行跨单位或全项目完成率计算。",
+            {
+                "verified_record_count": len(verified),
+                "excluded_unreviewed_count": len(rows) - len(verified),
+                "quantified_record_count": sum(len(items) for items in grouped.values()),
+                "unquantified_record_count": len(entries) - sum(len(items) for items in grouped.values()),
+                "groups": independent_groups,
+            },
+        )
 
     def land_summary(self, project_id: str, source: str) -> dict[str, Any]:
         source = self._prepare(project_id, source)
@@ -280,6 +503,39 @@ class CalculationService:
             check = float(data["width"]) * float(data["length"])
             unit = "m²"
             formula = "临时覆盖面积=length×width；长度和宽度单位 m，结果为 m²。"
+        elif kind == "topsoil_stripping":
+            data = self._numbers(values, ("area_hm2", "thickness_m"))
+            if data["thickness_m"] == 0:
+                raise CalculationError("thickness_m 必须大于 0")
+            quantity = data["area_hm2"] * Decimal(10000) * data["thickness_m"]
+            check = float(data["thickness_m"]) * float(data["area_hm2"]) * 10000.0
+            unit = "m³"
+            formula = (
+                "表土剥离量=area_hm2×10000×thickness_m；area_hm2 为实际可剥离净面积，"
+                "thickness_m 为经调查确认的平均剥离厚度，结果为自然方 m³，不含松散系数换算。"
+            )
+        elif kind == "sediment_basin":
+            data = self._numbers(values, ("length", "width", "depth"))
+            if any(data[key] == 0 for key in ("length", "width", "depth")):
+                raise CalculationError("length、width 和 depth 必须大于 0")
+            quantity = data["length"] * data["width"] * data["depth"]
+            check = float(data["depth"]) * float(data["length"]) * float(data["width"])
+            unit = "m³"
+            formula = (
+                "矩形沉沙池几何容积=length×width×depth；尺寸均为池内净尺寸，单位 m，结果 m³；"
+                "不含边坡、工作面、超高及结构厚度，不能直接替代施工开挖量或调洪校核。"
+            )
+        elif kind == "slope_protection":
+            data = self._numbers(values, ("length", "slope_length"))
+            if data["length"] == 0 or data["slope_length"] == 0:
+                raise CalculationError("length 和 slope_length 必须大于 0")
+            quantity = data["length"] * data["slope_length"]
+            check = float(data["slope_length"]) * float(data["length"])
+            unit = "m²"
+            formula = (
+                "坡面防护面积=length×slope_length；length 为坡面沿走向长度，"
+                "slope_length 为实际斜面长度而非水平投影，单位均为 m，结果 m²。"
+            )
         else:
             raise CalculationError(f"不支持的措施类型：{kind}")
         return self._record(
@@ -293,6 +549,8 @@ class CalculationService:
     ) -> dict[str, Any]:
         source = self._prepare(project_id, source)
         data = self._numbers(values, ("runoff_coefficient", "rainfall_mm_h", "area_km2"))
+        if data["runoff_coefficient"] > 1:
+            raise CalculationError("runoff_coefficient 必须位于 0 至 1 之间")
         flow = (
             Decimal("0.278") * data["runoff_coefficient"]
             * data["rainfall_mm_h"] * data["area_km2"]
@@ -333,6 +591,61 @@ class CalculationService:
             "roughness 为糙率 n，area 为过水断面面积 m²，hydraulic_radius 为水力半径 m，"
             "slope 为无量纲坡降，Q 单位 m³/s。",
             {"flow_m3_s": check},
+        )
+
+    def hydraulic_trapezoid(
+        self, project_id: str, values: Mapping[str, Any], source: str
+    ) -> dict[str, Any]:
+        source = self._prepare(project_id, source)
+        data = self._numbers(
+            values, ("bottom", "side_slope", "water_depth", "roughness", "slope")
+        )
+        for key in ("bottom", "water_depth", "roughness"):
+            if data[key] == 0:
+                raise CalculationError(f"{key} 必须大于 0")
+        area = (data["bottom"] + data["side_slope"] * data["water_depth"]) * data["water_depth"]
+        wetted_perimeter = (
+            data["bottom"]
+            + Decimal(2) * data["water_depth"]
+            * (Decimal(1) + data["side_slope"] * data["side_slope"]).sqrt()
+        )
+        hydraulic_radius = area / wetted_perimeter
+        flow = (
+            area / data["roughness"]
+            * (hydraulic_radius ** (Decimal(2) / Decimal(3)))
+            * data["slope"].sqrt()
+        )
+        bottom = float(data["bottom"])
+        side_slope = float(data["side_slope"])
+        depth = float(data["water_depth"])
+        area_check = depth * (bottom + side_slope * depth)
+        perimeter_check = bottom + 2.0 * depth * math.hypot(1.0, side_slope)
+        radius_check = area_check / perimeter_check
+        flow_check = (
+            area_check * math.pow(radius_check, 2.0 / 3.0)
+            * math.sqrt(float(data["slope"])) / float(data["roughness"])
+        )
+        return self._record(
+            project_id, "hydraulic_trapezoid", data,
+            {
+                "area_m2": area,
+                "wetted_perimeter_m": wetted_perimeter,
+                "hydraulic_radius_m": hydraulic_radius,
+                "flow_m3_s": flow,
+                "flow_unit": "m³/s",
+            },
+            source,
+            "梯形明渠均匀流：A=(bottom+side_slope×water_depth)×water_depth；"
+            "P=bottom+2×water_depth×sqrt(1+side_slope²)；R=A/P；"
+            "Q=A×R^(2/3)×sqrt(slope)/roughness。bottom、water_depth、P、R 单位为 m，"
+            "A 为 m²，slope 为无量纲水力坡降，Q 为 m³/s；仅校核所给水深下的均匀流过水能力，"
+            "不替代设计洪水、超高、淤积或非均匀流复核。",
+            {
+                "area_m2": area_check,
+                "wetted_perimeter_m": perimeter_check,
+                "hydraulic_radius_m": radius_check,
+                "flow_m3_s": flow_check,
+            },
         )
 
     def investment(
@@ -484,7 +797,7 @@ class CalculationService:
         module: str,
         inputs: Any,
         result: Any,
-        source: str,
+        source: str | list[str],
         formula: str,
         independent: Any,
     ) -> dict[str, Any]:
@@ -498,7 +811,7 @@ class CalculationService:
                 "result_json": self._json(result),
                 "formula": formula,
                 "formula_version": self.FORMULA_VERSION,
-                "sources_json": self._json([source]),
+                "sources_json": self._json([source] if isinstance(source, str) else source),
                 "status": status,
                 "review_status": "待人工确认",
                 "created_at": utc_now(),

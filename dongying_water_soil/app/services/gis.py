@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 from html import escape
 from pathlib import Path
 from typing import Any
@@ -10,17 +11,21 @@ class GISService:
     def inspect(self, path: str | Path) -> dict[str, Any]:
         source = Path(path)
         data = json.loads(source.read_text(encoding="utf-8-sig"))
-        if data.get("type") != "FeatureCollection" or not isinstance(data.get("features"), list):
+        if not isinstance(data, dict) or data.get("type") != "FeatureCollection" or not isinstance(data.get("features"), list):
             raise ValueError("仅支持标准GeoJSON FeatureCollection")
         points: list[tuple[float, float]] = []
         counts: dict[str, int] = {}
-        for feature in data["features"]:
-            geometry = feature.get("geometry") or {}
-            kind = geometry.get("type", "未知")
+        for index, feature in enumerate(data["features"], 1):
+            if not isinstance(feature, dict) or feature.get("type") != "Feature":
+                raise ValueError(f"第{index}个要素不是标准GeoJSON Feature")
+            geometry = feature.get("geometry")
+            if not isinstance(geometry, dict):
+                raise ValueError(f"第{index}个要素缺少几何对象")
+            kind = geometry.get("type")
+            coordinates = geometry.get("coordinates")
+            geometry_points = self._geometry_points(kind, coordinates, index)
             counts[kind] = counts.get(kind, 0) + 1
-            for point in self._points(geometry.get("coordinates", [])):
-                if len(point) >= 2 and all(isinstance(v, (int, float)) for v in point[:2]):
-                    points.append((float(point[0]), float(point[1])))
+            points.extend(geometry_points)
         if not points:
             raise ValueError("GeoJSON中没有可用坐标")
         xs, ys = zip(*points)
@@ -32,13 +37,59 @@ class GISService:
         }
 
     @classmethod
-    def _points(cls, coordinates: Any):
-        if isinstance(coordinates, list) and coordinates:
-            if isinstance(coordinates[0], (int, float)):
-                yield coordinates
-            else:
-                for child in coordinates:
-                    yield from cls._points(child)
+    def _geometry_points(cls, kind: Any, coordinates: Any, index: int) -> list[tuple[float, float]]:
+        supported = {"Point", "MultiPoint", "LineString", "MultiLineString", "Polygon", "MultiPolygon"}
+        if not isinstance(kind, str) or kind not in supported:
+            raise ValueError(f"第{index}个要素的几何类型{kind or '为空'}不受支持；GeometryCollection请先拆分")
+
+        def positions(value: Any) -> list[list[float]]:
+            if not isinstance(value, list):
+                raise ValueError(f"第{index}个{kind}要素坐标结构无效")
+            return list(value)
+
+        def position(value: Any) -> tuple[float, float]:
+            if not isinstance(value, list) or len(value) < 2:
+                raise ValueError(f"第{index}个{kind}要素存在无效坐标位置")
+            if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in value):
+                raise ValueError(f"第{index}个{kind}要素坐标必须为有限数值")
+            return float(value[0]), float(value[1])
+
+        def line(value: Any, closed: bool = False) -> list[tuple[float, float]]:
+            result = [position(point) for point in positions(value)]
+            minimum = 4 if closed else 2
+            if len(result) < minimum:
+                raise ValueError(f"第{index}个{kind}要素的坐标点不足{minimum}个")
+            if closed and result[0] != result[-1]:
+                raise ValueError(f"第{index}个{kind}要素的线性环未闭合")
+            return result
+
+        if kind == "Point":
+            return [position(coordinates)]
+        if kind == "MultiPoint":
+            result = [position(point) for point in positions(coordinates)]
+            if not result:
+                raise ValueError(f"第{index}个MultiPoint要素为空")
+            return result
+        if kind == "LineString":
+            return line(coordinates)
+        if kind == "MultiLineString":
+            lines = positions(coordinates)
+            if not lines:
+                raise ValueError(f"第{index}个MultiLineString要素为空")
+            return [point for item in lines for point in line(item)]
+        polygons = positions(coordinates)
+        if kind == "Polygon":
+            polygons = [polygons]
+        if not polygons:
+            raise ValueError(f"第{index}个{kind}要素为空")
+        result = []
+        for polygon in polygons:
+            rings = positions(polygon)
+            if not rings:
+                raise ValueError(f"第{index}个{kind}要素缺少线性环")
+            for ring in rings:
+                result.extend(line(ring, closed=True))
+        return result
 
     def export_svg(self, source: str | Path, destination: str | Path, title: str = "工程空间数据检查图") -> Path:
         info = self.inspect(source)
@@ -72,17 +123,21 @@ class GISService:
             color = colors[index % len(colors)]
             name = escape(str((feature.get("properties") or {}).get("name", f"要素{index + 1}")))
             if kind == "Polygon":
-                shapes.append(f'<path d="{path_data(coordinates)}" fill="{color}33" stroke="{color}" stroke-width="2"><title>{name}</title></path>')
+                shapes.append(f'<path d="{path_data(coordinates)}" fill="{color}33" fill-rule="evenodd" stroke="{color}" stroke-width="2"><title>{name}</title></path>')
             elif kind == "MultiPolygon":
                 for polygon in coordinates:
-                    shapes.append(f'<path d="{path_data(polygon)}" fill="{color}33" stroke="{color}" stroke-width="2"><title>{name}</title></path>')
-            elif kind == "LineString":
-                points = [project(point) for point in coordinates]
-                polyline = " ".join(f"{x:.2f},{y:.2f}" for x, y in points)
-                shapes.append(f'<polyline points="{polyline}" fill="none" stroke="{color}" stroke-width="3"><title>{name}</title></polyline>')
-            elif kind == "Point":
-                x, y = project(coordinates)
-                shapes.append(f'<circle cx="{x:.2f}" cy="{y:.2f}" r="6" fill="{color}"><title>{name}</title></circle>')
+                    shapes.append(f'<path d="{path_data(polygon)}" fill="{color}33" fill-rule="evenodd" stroke="{color}" stroke-width="2"><title>{name}</title></path>')
+            elif kind in {"LineString", "MultiLineString"}:
+                lines = [coordinates] if kind == "LineString" else coordinates
+                for line in lines:
+                    points = [project(point) for point in line]
+                    polyline = " ".join(f"{x:.2f},{y:.2f}" for x, y in points)
+                    shapes.append(f'<polyline points="{polyline}" fill="none" stroke="{color}" stroke-width="3"><title>{name}</title></polyline>')
+            elif kind in {"Point", "MultiPoint"}:
+                points = [coordinates] if kind == "Point" else coordinates
+                for point in points:
+                    x, y = project(point)
+                    shapes.append(f'<circle cx="{x:.2f}" cy="{y:.2f}" r="6" fill="{color}"><title>{name}</title></circle>')
         bounds_text = f"WGS84坐标范围：{min_x:.7f}, {min_y:.7f} — {max_x:.7f}, {max_y:.7f}"
         svg = f'''<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">
 <rect width="100%" height="100%" fill="#F7F8F5"/>

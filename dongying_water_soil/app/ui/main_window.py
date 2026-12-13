@@ -64,7 +64,7 @@ class MainWindow(QMainWindow):
         self.navigation.setObjectName("Navigation")
         names = [
             "首页", "项目管理", "项目智能诊断", "方案书编制", "方案表编制", "监测编制", "验收编制",
-            "专业计算", "自动制图", "AI 专家审核", "法规与知识库", "AI 模型管理", "项目档案", "项目经营", "软件设置",
+            "专业计算", "CAD/GIS 数据", "AI 辅助审核", "法规与知识库", "AI 模型管理", "项目档案", "项目经营", "软件设置",
         ]
         icons = [
             QStyle.StandardPixmap.SP_ComputerIcon, QStyle.StandardPixmap.SP_DirHomeIcon,

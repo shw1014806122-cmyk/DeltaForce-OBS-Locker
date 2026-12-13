@@ -1,14 +1,31 @@
 from __future__ import annotations
 
-from typing import Any, Callable
+import hashlib
+import json
+from typing import TYPE_CHECKING, Any
 
 from app.constants import EXPERTS
 from app.database import Database, utc_now
 from app.services.diagnostics import DiagnosisService
 
+if TYPE_CHECKING:
+    from app.services.models import ModelService
+
+
+EXPERT_TASKS = {
+    "水土保持专家": "核查防治责任范围、预测、措施体系、防治指标及监测验收之间的证据缺口和数据矛盾",
+    "工程设计专家": "核查工程组成、占地、土石方、措施布置及不同工程单元之间的一致性",
+    "水文水力专家": "核查水文水力计算的适用条件、单位、输入来源及排水措施衔接，不补造设计参数",
+    "造价专家": "核查措施工程量、单价来源、费用汇总及工程量与投资之间的对应关系",
+    "法规专家": "核查成果形式、法规标准引用、适用区域和效力状态；无法从输入核验时明确列为待人工确认",
+    "资料真实性专家": "核查原始资料、来源、版本、签署和证据链缺口，不推断未提供的工程事实",
+    "报告审核专家": "核查成果章节、表格、编号、前后表述和计算引用的一致性",
+    "总审核专家": "汇总输入中已有的专业问题，识别跨专业矛盾和重大缺项，不得代替其他专业作出合规通过结论",
+}
+
 
 class ReviewService:
-    """离线规则预审：用于发现证据缺口，不冒充在线AI或真实专家。"""
+    """离线规则与在线AI辅助复核；二者均不冒充真实专家签署意见。"""
 
     def __init__(self, db: Database):
         self.db = db
@@ -110,6 +127,163 @@ class ReviewService:
             {"status": "已整改", "resolution": resolution.strip(), "resolved_at": utc_now()},
         )
         self.db.log("整改审核问题", finding["title"], finding["project_id"])
+
+    def run_online(
+        self,
+        project_id: str,
+        assignments: dict[str, str],
+        model_service: ModelService,
+        requested_by: str,
+        deliverable_type: str = "综合成果",
+    ) -> dict[str, Any]:
+        operator = requested_by.strip()
+        if not operator:
+            raise ValueError("在线复核操作人不能为空")
+        project = self.db.get("projects", project_id)
+        if not project:
+            raise ValueError("项目不存在")
+        unknown = set(assignments) - set(EXPERTS)
+        if unknown:
+            raise ValueError("在线复核包含未知专业分工")
+        selected = {expert: assignments.get(expert, "").strip() for expert in EXPERTS}
+        selected = {expert: config_id for expert, config_id in selected.items() if config_id}
+        if not selected:
+            raise ValueError("至少为一个专业分配在线模型")
+        configs = {}
+        for expert, config_id in selected.items():
+            config = self.db.get("model_configs", config_id)
+            if not config:
+                raise ValueError(f"{expert}分配的模型配置不存在")
+            configs[expert] = config
+
+        payload = {
+            "notice": "仅作在线AI辅助复核，不是人工专家意见；未知事实必须标记为无法判断。",
+            "project": {
+                key: project[key] for key in (
+                    "code", "name", "client", "location", "project_type", "content",
+                    "land_area", "earthwork_volume", "version",
+                )
+            },
+            "diagnosis": DiagnosisService(self.db).run(project_id, save=False),
+            "open_rule_findings": [
+                {key: row[key] for key in ("expert", "level", "title", "detail")}
+                for row in self.findings(project_id, include_resolved=False)
+            ],
+        }
+        input_json = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+        input_sha256 = hashlib.sha256(input_json.encode("utf-8")).hexdigest()
+        assignment_snapshot = {
+            expert: {
+                "config_id": config["id"], "provider": config["provider"],
+                "model": config["model"], "task": EXPERT_TASKS[expert],
+            }
+            for expert, config in configs.items()
+        }
+        run_id = self.db.insert("ai_review_runs", {
+            "project_id": project_id, "deliverable_type": deliverable_type,
+            "requested_by": operator, "input_json": input_json, "input_sha256": input_sha256,
+            "assignments_json": json.dumps(assignment_snapshot, ensure_ascii=False),
+            "status": "执行中", "created_at": utc_now(),
+        })
+        opinion_ids: dict[str, str] = {}
+        for expert, config in configs.items():
+            opinion_ids[expert] = self.db.insert("ai_review_opinions", {
+                "run_id": run_id, "project_id": project_id, "expert": expert,
+                "task": EXPERT_TASKS[expert], "config_id": config["id"],
+                "provider": config["provider"], "model": config["model"],
+                "status": "待调用", "created_at": utc_now(),
+            })
+
+        succeeded = 0
+        failed = 0
+        for expert, config in configs.items():
+            opinion_id = opinion_ids[expert]
+            system_prompt = (
+                f"你是在线AI复核助手，当前仅承担“{expert}”的辅助检查任务，不是真实专家。"
+                f"任务分工：{EXPERT_TASKS[expert]}。"
+                "只能依据输入指出问题、证据缺口和矛盾；不得补造工程事实、监测数据、坐标、尺寸、参数或法规条文，"
+                "不得给出人工审核通过、合规通过或签章结论。按“发现问题 / 证据缺口 / 需人工确认”输出中文原始意见；"
+                "没有依据时明确写无法判断。"
+            )
+            try:
+                content = model_service.chat(config["id"], [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": input_json},
+                ])
+                if not content.strip():
+                    raise ValueError("模型返回空内容")
+                self.db.update("ai_review_opinions", opinion_id, {
+                    "status": "已返回", "raw_opinion": content, "completed_at": utc_now(),
+                })
+                succeeded += 1
+            except Exception as exc:
+                self.db.update("ai_review_opinions", opinion_id, {
+                    "status": "调用失败", "error": str(exc), "completed_at": utc_now(),
+                })
+                failed += 1
+        status = "已完成" if not failed else ("全部失败" if not succeeded else "部分失败")
+        self.db.update("ai_review_runs", run_id, {"status": status, "completed_at": utc_now()})
+        self.db.log(
+            "在线多模型辅助复核",
+            f"{len(configs)}个专业分工；返回{succeeded}项，失败{failed}项；未记录密钥",
+            project_id,
+        )
+        return {"run_id": run_id, "status": status, "succeeded": succeeded, "failed": failed}
+
+    def online_opinions(self, project_id: str) -> list[dict[str, Any]]:
+        return self.db.all(
+            "SELECT * FROM ai_review_opinions WHERE project_id = ? ORDER BY created_at DESC, expert",
+            (project_id,),
+        )
+
+    def dispose_online(
+        self,
+        opinion_id: str,
+        decision: str,
+        note: str,
+        operator: str,
+        title: str = "",
+        level: str = "二级",
+    ) -> str | None:
+        opinion = self.db.get("ai_review_opinions", opinion_id)
+        if not opinion:
+            raise ValueError("在线AI意见不存在")
+        if opinion["status"] != "已返回" or opinion["disposition"] != "待人工甄别":
+            raise ValueError("仅可对尚未处置且已成功返回的在线AI意见登记一次处置")
+        if decision not in {"采纳", "部分采纳", "驳回", "仅记录"}:
+            raise ValueError("人工处置结论无效")
+        note = note.strip()
+        operator = operator.strip()
+        if not note or not operator:
+            raise ValueError("人工处置依据和处置人均不能为空")
+        finding_id = None
+        if decision in {"采纳", "部分采纳"}:
+            if not title.strip():
+                raise ValueError("采纳AI意见时必须填写整改线索标题")
+            if level not in {"一级", "二级", "三级", "四级"}:
+                raise ValueError("整改线索级别无效")
+            run = self.db.get("ai_review_runs", opinion["run_id"])
+            finding_id = self.db.insert("review_findings", {
+                "project_id": opinion["project_id"], "deliverable_type": run["deliverable_type"],
+                "expert": opinion["expert"], "level": level,
+                "title": f"AI整改线索（人工{decision}）：{title.strip()}",
+                "detail": (
+                    f"以下来自{opinion['provider']} / {opinion['model']}的在线AI原始输出，"
+                    f"由{operator}人工{decision}为整改线索，不是人工专家签署意见：\n{opinion['raw_opinion']}"
+                ),
+                "recommendation": note, "created_at": utc_now(),
+            })
+        created_at = utc_now()
+        self.db.insert("ai_review_dispositions", {
+            "opinion_id": opinion_id, "decision": decision, "note": note,
+            "operator": operator, "finding_id": finding_id, "created_at": created_at,
+        })
+        self.db.update("ai_review_opinions", opinion_id, {
+            "disposition": decision, "disposition_note": note,
+            "disposition_by": operator, "disposition_at": created_at, "finding_id": finding_id,
+        })
+        self.db.log("人工处置在线AI意见", f"{opinion['expert']}：{decision}", opinion["project_id"])
+        return finding_id
 
     def summary(self, project_id: str) -> dict[str, int]:
         rows = self.findings(project_id, include_resolved=False)

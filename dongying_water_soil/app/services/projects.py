@@ -27,13 +27,38 @@ BUSINESS_FIELDS = {
 
 
 class ProjectService:
+    DELIVERY_STATUSES = {"已交付", "已归档", "已结算"}
+
     def __init__(self, db: Database):
         self.db = db
+
+    def _require_delivery_gate(self, project: dict[str, Any]) -> None:
+        gate = self.db.one(
+            "SELECT g.*, d.path AS deliverable_path FROM quality_gates g "
+            "JOIN deliverables d ON d.id = g.deliverable_id "
+            "WHERE g.project_id = ? AND g.status = '通过' "
+            "ORDER BY g.created_at DESC, g.rowid DESC LIMIT 1",
+            (project["id"],),
+        )
+        if not gate:
+            raise ValueError("没有质量门通过记录，不能进入交付、归档或结算状态")
+        if gate["project_version"] != project["version"]:
+            raise ValueError("项目数据在质量门通过后已变化，须重新执行质量门")
+        from app.services.reports import ReportService
+        if gate["source_fingerprint"] != ReportService(self.db).source_fingerprint(project["id"]):
+            raise ValueError("质量门后的资料、计算、监测或审核状态已变化，须重新生成成果并执行质量门")
+        from pathlib import Path
+        from app.services.documents import DocumentService
+        path = Path(gate["deliverable_path"])
+        if not path.is_file() or DocumentService.sha256(path) != gate["deliverable_sha256"]:
+            raise ValueError("质量门对应的成果文件已缺失或变化，须重新执行质量门")
 
     def create(self, data: dict[str, Any]) -> str:
         name = str(data.get("name", "")).strip()
         if not name:
             raise ValueError("项目名称不能为空")
+        if data.get("status") in self.DELIVERY_STATUSES:
+            raise ValueError("新项目不能直接进入交付、归档或结算状态")
         now = utc_now()
         year = datetime.now().year
         count = self.db.one(
@@ -69,6 +94,19 @@ class ProjectService:
         record = {key: data[key] for key in PROJECT_FIELDS if key in data}
         if "name" in record and not str(record["name"]).strip():
             raise ValueError("项目名称不能为空")
+        new_status = record.get("status")
+        content_changed = any(
+            key != "status" and record[key] != previous[key] for key in record
+        )
+        if (
+            previous["status"] in self.DELIVERY_STATUSES and content_changed
+            and (new_status is None or new_status in self.DELIVERY_STATUSES)
+        ):
+            raise ValueError("已交付项目不能直接修改事实数据；请先转为整改状态并重新执行质量门")
+        if new_status in self.DELIVERY_STATUSES and previous["status"] not in self.DELIVERY_STATUSES:
+            if content_changed:
+                raise ValueError("请先保存项目变更，再针对最新数据执行质量门后交付")
+            self._require_delivery_gate(previous)
         record["updated_at"] = utc_now()
         record["version"] = int(previous["version"]) + 1
         self.db.update("projects", project_id, record)

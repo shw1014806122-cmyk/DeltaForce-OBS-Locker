@@ -187,6 +187,9 @@ class CalculationsPage(Page):
             ("植物栽植数量（株）", "planting", [("area_hm2", "种植面积（hm²）"), ("row_spacing", "行距（m）"), ("plant_spacing", "株距（m）")]),
             ("播种量（kg）", "seeding", [("area_hm2", "播种面积（hm²）"), ("rate_kg_hm2", "播种定额（kg/hm²）")]),
             ("临时苫盖（m²）", "temporary_cover", [("length", "长度（m）"), ("width", "宽度（m）")]),
+            ("表土剥离量（m³）", "topsoil_stripping", [("area_hm2", "可剥离净面积（hm²）"), ("thickness_m", "平均剥离厚度（m）")]),
+            ("矩形沉沙池几何容积（m³）", "sediment_basin", [("length", "池内净长（m）"), ("width", "池内净宽（m）"), ("depth", "有效深度（m）")]),
+            ("坡面防护面积（m²）", "slope_protection", [("length", "坡面走向长度（m）"), ("slope_length", "实际斜面长度（m）")]),
         ]
         self.measure_definitions = kinds
         for kind in kinds:
@@ -277,6 +280,44 @@ class CalculationsPage(Page):
         manning_run.clicked.connect(run_manning)
         manning_form.addRow(manning_run)
         sub.addTab(manning, "曼宁公式过水能力")
+
+        trapezoid = QWidget()
+        trapezoid_form = QFormLayout(trapezoid)
+        trapezoid_fields = {}
+        trapezoid_definitions = (
+            ("bottom", "渠底宽b（m）"),
+            ("side_slope", "边坡系数m"),
+            ("water_depth", "校核水深h（m）"),
+            ("roughness", "糙率n"),
+            ("slope", "水力坡度S（小数）"),
+        )
+        for key, title in trapezoid_definitions:
+            trapezoid_fields[key] = QLineEdit()
+            trapezoid_form.addRow(title, trapezoid_fields[key])
+        trapezoid_source = QLineEdit()
+        trapezoid_form.addRow("断面、水深及糙率来源 *", trapezoid_source)
+
+        def run_trapezoid() -> None:
+            try:
+                values = {
+                    key: self._number(
+                        trapezoid_fields[key], title,
+                        allow_zero=key in {"side_slope", "slope"},
+                    )
+                    for key, title in trapezoid_definitions
+                }
+                record = self.context.calculations.hydraulic_trapezoid(
+                    self.context.require_project()["id"], values, trapezoid_source.text().strip()
+                )
+                self.show_record(record)
+                self.context.touch()
+                self.refresh_history()
+            except Exception as exc:
+                self.error(exc)
+        trapezoid_run = button("计算梯形明渠均匀流", primary=True)
+        trapezoid_run.clicked.connect(run_trapezoid)
+        trapezoid_form.addRow(trapezoid_run)
+        sub.addTab(trapezoid, "梯形明渠 A/P/R/Q")
         self.tabs.addTab(page, "水力计算")
 
     def _investment_tab(self) -> None:
